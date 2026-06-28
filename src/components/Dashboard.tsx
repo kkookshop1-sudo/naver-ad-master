@@ -27,6 +27,162 @@ const Dashboard: React.FC<DashboardProps> = ({ userId }) => {
     const [modalPeriod, setModalPeriod] = useState(7);
     const [chartViewMode, setChartViewMode] = useState<'daily' | 'hourly'>('daily');
     const [actionStatus, setActionStatus] = useState<{ status: 'success' | 'error' | 'loading', message: string, detail?: string } | null>(null);
+    
+    // [추가] 전체 키워드 전술 통제용 상태
+    const [keywordPerfList, setKeywordPerfList] = useState<any[]>([]);
+    const [isFetchingKeywords, setIsFetchingKeywords] = useState(false);
+    const [showAiSuggestions, setShowAiSuggestions] = useState(false);
+    const [aiSuggestions, setAiSuggestions] = useState<any[]>([]);
+
+    // [추가] AI 전술 건의 생성 엔진
+    const generateAiSuggestions = useCallback((perfList: any[]) => {
+        const suggestions: any[] = [];
+        perfList.forEach(k => {
+            // 누수 키워드 (광고비가 ₩1,000 이상 나갔는데 매출이 0원이고 현재 켜져 있는 상태)
+            if (k.cost >= 1000 && k.revenue === 0 && !k.userLock) {
+                suggestions.push({
+                    type: 'leak',
+                    keywordId: k.keywordId,
+                    keyword: k.keyword,
+                    campaignName: k.campaignName,
+                    adGroupName: k.adGroupName,
+                    cost: k.cost,
+                    revenue: k.revenue,
+                    roas: k.roas,
+                    reason: `광고비가 ₩${k.cost.toLocaleString()}원 투입되었으나 매출이 발생하지 않아 누수가 진행 중입니다.`,
+                    recommendation: '즉시 OFF(일시정지)하여 추가 누수를 원천 차단하십시오.'
+                });
+            }
+            // 에이스 키워드 (ROAS 300% 이상, 클릭 2회 이상, 현재 켜져 있는 상태)
+            else if (k.roas >= 300 && k.clkCnt >= 2 && !k.userLock) {
+                suggestions.push({
+                    type: 'ace',
+                    keywordId: k.keywordId,
+                    keyword: k.keyword,
+                    campaignName: k.campaignName,
+                    adGroupName: k.adGroupName,
+                    cost: k.cost,
+                    revenue: k.revenue,
+                    roas: k.roas,
+                    bid: k.bid,
+                    reason: `수익률(ROAS)이 ${k.roas}%로 지극히 우수한 황금 에이스 키워드입니다.`,
+                    recommendation: '입찰가를 5~10% 증액하여 노출 경쟁력을 극대화하십시오.'
+                });
+            }
+        });
+        setAiSuggestions(suggestions);
+    }, []);
+
+    // [추가] 전체 키워드 성과 수집 엔진 (Rate Limit 방어 설계)
+    const fetchKeywordPerformance = useCallback(async (campaigns: any[]) => {
+        if (!userId || campaigns.length === 0) return;
+        setIsFetchingKeywords(true);
+        try {
+            const allKeywords: any[] = [];
+            // 상위 10개 캠페인만 딥 스캔하여 속도 제한 방어
+            const targetCampaigns = campaigns.slice(0, 10);
+
+            for (const camp of targetCampaigns) {
+                try {
+                    const adgroupsRes = await naverAdApi.getAdGroups(camp.nccCampaignId, userId);
+                    const adgroups = Array.isArray(adgroupsRes) ? adgroupsRes : (adgroupsRes.list || []);
+                    
+                    // 상위 최대 2개 광고그룹만 수집하여 효율화
+                    for (const group of adgroups.slice(0, 2)) {
+                        const kwsRes = await naverAdApi.getKeywords(group.nccAdgroupId, userId);
+                        const kws = Array.isArray(kwsRes) ? kwsRes : (kwsRes.list || []);
+                        
+                        kws.forEach((k: any) => {
+                            allKeywords.push({
+                                keywordId: k.nccKeywordId,
+                                keyword: k.keyword,
+                                campaignName: camp.name,
+                                adGroupName: group.name,
+                                adGroupId: group.nccAdgroupId,
+                                bid: k.bid || group.bid || 70,
+                                userLock: k.userLock // true = OFF(PAUSED), false = ON
+                            });
+                        });
+                        await new Promise(r => setTimeout(r, 100)); // 속도 제한 준수 지연
+                    }
+                } catch (e) {
+                    console.warn(`Failed to gather keywords for campaign ${camp.nccCampaignId}:`, e);
+                }
+            }
+
+            if (allKeywords.length === 0) {
+                setKeywordPerfList([]);
+                setIsFetchingKeywords(false);
+                return;
+            }
+
+            // 최근 7일 기준으로 성과 데이터 조회
+            const todayStr = new Date().toISOString().split('T')[0];
+            const sinceDate = new Date();
+            sinceDate.setDate(sinceDate.getDate() - 7);
+            const sinceStr = sinceDate.toISOString().split('T')[0];
+
+            // nccKeywordId들을 20개씩 묶어서 대량 조회
+            const batchSize = 20;
+            const perfMap: Record<string, any> = {};
+
+            for (let i = 0; i < allKeywords.length; i += batchSize) {
+                const batch = allKeywords.slice(i, i + batchSize);
+                const idsParam = batch.map(k => k.keywordId).join(',');
+                
+                try {
+                    const statsRes = await naverAdApi.getStats(idsParam, sinceStr, todayStr, 'KEYWORD', userId);
+                    const statsList = statsRes?.dailyStatResponse?.data || statsRes?.data || (Array.isArray(statsRes) ? statsRes : []);
+                    
+                    if (Array.isArray(statsList)) {
+                        statsList.forEach((s: any) => {
+                            if (!perfMap[s.id]) {
+                                perfMap[s.id] = { impCnt: 0, clkCnt: 0, cost: 0, revenue: 0, convCnt: 0 };
+                            }
+                            perfMap[s.id].impCnt += s.impCnt || 0;
+                            perfMap[s.id].clkCnt += s.clkCnt || 0;
+                            perfMap[s.id].cost += s.salesAmt || 0; // 네이버 API에서 salesAmt는 사용자가 지출한 광고 비용임
+                            perfMap[s.id].revenue += s.convAmt || 0; // convAmt는 전환 매출액임
+                            perfMap[s.id].convCnt += s.ccnt || 0;
+                        });
+                    }
+                } catch (e) {
+                    console.warn(`Failed to fetch stats for keyword batch:`, e);
+                }
+                await new Promise(r => setTimeout(r, 150)); // 지연
+            }
+
+            // 성과 데이터 결합 및 상태 업데이트
+            const combinedList = allKeywords.map(k => {
+                const perf = perfMap[k.keywordId] || { impCnt: 0, clkCnt: 0, cost: 0, revenue: 0, convCnt: 0 };
+                const roas = perf.cost > 0 ? Math.round((perf.revenue / perf.cost) * 100) : 0;
+                const ctr = perf.impCnt > 0 ? Number(((perf.clkCnt / perf.impCnt) * 100).toFixed(2)) : 0;
+                
+                return {
+                    ...k,
+                    impCnt: perf.impCnt,
+                    clkCnt: perf.clkCnt,
+                    ctr,
+                    cost: perf.cost,
+                    revenue: perf.revenue,
+                    convCnt: perf.convCnt,
+                    roas
+                };
+            });
+
+            // 기본은 지출 많은 순으로 정렬
+            combinedList.sort((a, b) => b.cost - a.cost);
+            setKeywordPerfList(combinedList);
+
+            // AI 추천 리스트 생성
+            generateAiSuggestions(combinedList);
+
+        } catch (err) {
+            console.error('Error fetching keyword performance:', err);
+        } finally {
+            setIsFetchingKeywords(false);
+        }
+    }, [userId, generateAiSuggestions]);
 
     // [추가] 캠페인별 주요 키워드 일괄 수집 엔진
     const fetchKeywordsForAll = async (campaigns: any[]) => {
@@ -174,6 +330,10 @@ const Dashboard: React.FC<DashboardProps> = ({ userId }) => {
 
                         const latestSale = finalProcessed.find(d => d.name === '오늘')?.totalRevenue || 0;
                         localStorage.setItem(`real_total_sales_today_${userId}`, latestSale.toString());
+
+                        if (campaignList.length > 0) {
+                            fetchKeywordPerformance(campaignList);
+                        }
 
                     } catch (statErr) {
                         console.warn('Daily Stats aggregation failed:', statErr);
@@ -344,6 +504,78 @@ const Dashboard: React.FC<DashboardProps> = ({ userId }) => {
             setTimeout(() => setActionStatus(null), 5000);
         } catch (err: any) {
             setActionStatus({ status: 'error', message: '상태 변경 실패', detail: err.message });
+            setTimeout(() => setActionStatus(null), 5000);
+        }
+    };
+
+    // [추가] 키워드 ON/OFF 제어 핸들러
+    const handleToggleKeyword = async (keywordId: string, currentStatus: boolean) => {
+        setActionStatus({ status: 'loading', message: '키워드 상태 변경 전송 중...' });
+        try {
+            // currentStatus: true = PAUSED(OFF), false = ON
+            const nextStatus = !currentStatus;
+            await naverAdApi.updateKeywordStatus(keywordId, nextStatus, userId);
+            await fetchRealCampaigns(); // 목록 재호출
+            
+            setActionStatus({ 
+                status: 'success', 
+                message: `키워드가 성공적으로 ${nextStatus ? 'OFF (일시정지)' : 'ON (노출)'} 상태로 변경되었습니다.` 
+            });
+            setTimeout(() => setActionStatus(null), 5000);
+        } catch (err: any) {
+            setActionStatus({ status: 'error', message: '키워드 상태 변경 실패', detail: err.message });
+            setTimeout(() => setActionStatus(null), 5000);
+        }
+    };
+
+    // [추가] 키워드 입찰가 증감 변경 핸들러
+    const handleModifyKeywordBid = async (keywordId: string, keywordName: string, currentBid: number, targetBid: number) => {
+        const changeAmount = targetBid - currentBid;
+        const changeText = changeAmount > 0 ? `₩${changeAmount.toLocaleString()}원 증액` : `₩${Math.abs(changeAmount).toLocaleString()}원 감액`;
+        setActionStatus({ status: 'loading', message: `입찰가 ${changeText} 중...` });
+        
+        try {
+            await naverAdApi.updateKeywordBid(keywordId, targetBid, userId);
+            await fetchRealCampaigns();
+            
+            setActionStatus({ 
+                status: 'success', 
+                message: `[${keywordName}] 입찰가가 ₩${targetBid.toLocaleString()}원으로 변경되었습니다. (${changeText})` 
+            });
+            setTimeout(() => setActionStatus(null), 5000);
+        } catch (err: any) {
+            setActionStatus({ status: 'error', message: '입찰가 변경 실패', detail: err.message });
+            setTimeout(() => setActionStatus(null), 5000);
+        }
+    };
+
+    // [추가] 키워드 1위 예상가 입찰 핸들러
+    const handleKeyword1stBid = async (keywordId: string, keywordName: string) => {
+        setActionStatus({ status: 'loading', message: '1위 예상 입찰가 정보 파악 중...' });
+        try {
+            const bidRes = await naverAdApi.getEstimateBid(keywordName, userId);
+            const estimates = bidRes?.list || bidRes?.estimate || [];
+            
+            if (Array.isArray(estimates) && estimates.length > 0) {
+                const firstBid = estimates[0]?.bid || estimates[0]?.minBid || 0;
+                if (firstBid > 0) {
+                    setActionStatus({ status: 'loading', message: `1위 입찰가 ₩${firstBid.toLocaleString()}원으로 조율 중...` });
+                    await naverAdApi.updateKeywordBid(keywordId, firstBid, userId);
+                    await fetchRealCampaigns();
+                    
+                    setActionStatus({ 
+                        status: 'success', 
+                        message: `[${keywordName}] 입찰가가 1위 예상가인 ₩${firstBid.toLocaleString()}원으로 상향 조정되었습니다. 🚀` 
+                    });
+                } else {
+                    throw new Error('네이버 예상가 정보가 없습니다.');
+                }
+            } else {
+                throw new Error('예상 입찰가 리스트 수집 불가.');
+            }
+            setTimeout(() => setActionStatus(null), 5000);
+        } catch (err: any) {
+            setActionStatus({ status: 'error', message: '1위 예상가 조정 실패', detail: err.message });
             setTimeout(() => setActionStatus(null), 5000);
         }
     };
@@ -538,6 +770,19 @@ const Dashboard: React.FC<DashboardProps> = ({ userId }) => {
                             <span className="material-symbols-outlined text-sm">{chartViewMode === 'hourly' ? 'schedule' : 'history'}</span>
                             <span className="text-[10px] font-black uppercase tracking-widest">
                                 {chartViewMode === 'hourly' ? '24h 집중도 분석' : '시간대별 보기'}
+                            </span>
+                        </button>
+                    </div>
+
+                    {/* [추가] AI 전술 건의함 버튼 */}
+                    <div className="flex items-center gap-2 ml-2 pl-2 border-l border-white/10 relative group">
+                        <button
+                            onClick={() => setShowAiSuggestions(true)}
+                            className="flex items-center gap-2 px-6 py-3 rounded-2xl transition-all duration-300 border-2 bg-gradient-to-r from-amber-500/10 to-orange-500/10 border-amber-500/30 text-amber-500 hover:from-amber-500/20 hover:to-orange-500/20 shadow-[0_0_20px_rgba(245,158,11,0.1)]"
+                        >
+                            <span className="material-symbols-outlined text-sm">notifications_active</span>
+                            <span className="text-[10px] font-black uppercase tracking-widest">
+                                AI 전술 건의 ({aiSuggestions.length})
                             </span>
                         </button>
                     </div>
@@ -903,6 +1148,180 @@ const Dashboard: React.FC<DashboardProps> = ({ userId }) => {
                 </div>
             </motion.section>
 
+            {/* [신규] 실시간 키워드 전술 통제실 섹션 */}
+            <motion.section
+                initial={{ opacity: 0, y: 40 }}
+                animate={{ opacity: 1, y: 0 }}
+                className="glass-panel p-12 overflow-hidden"
+            >
+                <div className="flex flex-col md:flex-row md:items-center justify-between gap-6 mb-12">
+                    <div className="flex items-center gap-4">
+                        <div className="w-10 h-10 rounded-full bg-amber-500/10 flex items-center justify-center border border-amber-500/20 shrink-0">
+                            <span className="material-symbols-outlined text-amber-500 text-xl">gavel</span>
+                        </div>
+                        <div>
+                            <h3 className="text-2xl font-black text-white italic tracking-tighter">실시간 키워드 전술 통제실</h3>
+                            <p className="text-[10px] text-slate-500 font-bold uppercase tracking-widest mt-1">지출액 대비 수익률 밀착 감시 및 즉시 차단/증액 제어판</p>
+                        </div>
+                    </div>
+                    
+                    <div className="flex items-center gap-4">
+                        {isFetchingKeywords && (
+                            <div className="flex items-center gap-2 text-[10px] text-amber-500 font-bold">
+                                <span className="animate-spin material-symbols-outlined text-xs">sync</span>
+                                📡 네이버 키워드 트래픽 정밀 분석 중...
+                            </div>
+                        )}
+                        <span className="text-[9px] font-black px-3 py-1.5 rounded-full bg-white/5 border border-white/5 text-slate-400">
+                            스캔된 키워드: {keywordPerfList.length}개
+                        </span>
+                    </div>
+                </div>
+
+                <div className="overflow-x-auto rounded-[2rem] border border-white/[0.08] shadow-2xl">
+                    <table className="w-full text-left">
+                        <thead className="bg-white/[0.03] text-[10px] font-black text-slate-500 uppercase tracking-[0.2em] border-b border-white/[0.08]">
+                            <tr>
+                                <th className="px-10 py-6">전술 키워드</th>
+                                <th className="px-10 py-6 text-center">광고 투입비 vs 수익</th>
+                                <th className="px-10 py-6 text-center">수익률 (ROAS)</th>
+                                <th className="px-10 py-6 text-center">전술 경보 (누수/에이스)</th>
+                                <th className="px-10 py-6 text-center">현재 입찰가</th>
+                                <th className="px-10 py-6 text-right">실시간 통제 조치</th>
+                            </tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/[0.05]">
+                            {keywordPerfList.map((k, i) => {
+                                const isAce = k.roas >= 300 && k.clkCnt >= 2;
+                                const isLeak = k.cost >= 1000 && k.revenue === 0;
+
+                                // 예상 입찰가 연산
+                                const bidPlus5 = Math.round(k.bid * 1.05);
+                                const diff5 = bidPlus5 - k.bid;
+                                const bidPlus10 = Math.round(k.bid * 1.10);
+                                const diff10 = bidPlus10 - k.bid;
+
+                                return (
+                                    <motion.tr
+                                        key={i}
+                                        whileHover={{ backgroundColor: 'rgba(255,255,255,0.01)' }}
+                                        className="transition-all group"
+                                    >
+                                        {/* 키워드명 및 캠페인/그룹 */}
+                                        <td className="px-10 py-6">
+                                            <div>
+                                                <p className="text-base font-black text-white tracking-tight">{k.keyword}</p>
+                                                <p className="text-[9px] text-slate-500 font-bold uppercase mt-1">
+                                                    {k.campaignName} &gt; {k.adGroupName}
+                                                </p>
+                                            </div>
+                                        </td>
+
+                                        {/* 광고비 vs 수익 */}
+                                        <td className="px-10 py-6 text-center font-bold">
+                                            <div className="flex flex-col items-center">
+                                                <span className="text-[11px] text-slate-500">투입: ₩{k.cost.toLocaleString()}</span>
+                                                <span className="text-sm text-white mt-0.5">수익: ₩{k.revenue.toLocaleString()}</span>
+                                            </div>
+                                        </td>
+
+                                        {/* ROAS */}
+                                        <td className="px-10 py-6 text-center font-black text-base italic text-glow">
+                                            <span className={isAce ? 'text-[#03c75a]' : isLeak ? 'text-rose-500' : 'text-slate-400'}>
+                                                {k.roas}%
+                                            </span>
+                                        </td>
+
+                                        {/* 전술 경보 배지 */}
+                                        <td className="px-10 py-6 text-center">
+                                            {isAce && (
+                                                <span className="px-3 py-1.5 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-[10px] font-black tracking-widest uppercase animate-pulse">
+                                                    👑 아주 좋음
+                                                </span>
+                                            )}
+                                            {isLeak && (
+                                                <span className="px-3 py-1.5 rounded-full bg-rose-500/10 border border-rose-500/30 text-rose-500 text-[10px] font-black tracking-widest uppercase">
+                                                    ⚠️ 누수 -₩{k.cost.toLocaleString()}
+                                                </span>
+                                            )}
+                                            {!isAce && !isLeak && (
+                                                <span className="text-slate-600 text-[10px] font-bold">관측 대기</span>
+                                            )}
+                                        </td>
+
+                                        {/* 현재 입찰가 */}
+                                        <td className="px-10 py-6 text-center font-mono font-bold text-slate-300">
+                                            ₩{k.bid.toLocaleString()}
+                                        </td>
+
+                                        {/* 조치 액션 버튼 그룹 */}
+                                        <td className="px-10 py-6 text-right">
+                                            <div className="flex justify-end items-center gap-3">
+                                                {/* OFF / ON 버튼 */}
+                                                <button
+                                                    onClick={() => handleToggleKeyword(k.keywordId, k.userLock)}
+                                                    className={`px-4 py-2 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all ${
+                                                        k.userLock 
+                                                        ? 'bg-slate-800 border border-slate-700 text-slate-400 hover:bg-slate-700 hover:text-white' 
+                                                        : 'bg-rose-500/10 border border-rose-500/30 text-rose-500 hover:bg-rose-500/20'
+                                                    }`}
+                                                >
+                                                    {k.userLock ? 'ON (켜기)' : 'OFF (차단)'}
+                                                </button>
+
+                                                {/* +5% 증액 버튼 */}
+                                                <button
+                                                    onClick={() => handleModifyKeywordBid(k.keywordId, k.keyword, k.bid, bidPlus5)}
+                                                    disabled={k.userLock}
+                                                    className="px-4 py-2 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-500 hover:bg-amber-500/20 text-[10px] font-black uppercase transition-all disabled:opacity-30 disabled:cursor-not-allowed group/btn relative"
+                                                >
+                                                    +5%
+                                                    <span className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 hidden group-hover/btn:block w-48 p-3 bg-[#0f1315] border border-amber-500/30 text-white rounded-xl shadow-2xl text-[9px] font-bold text-center z-50 pointer-events-none">
+                                                        예상: ₩{bidPlus5.toLocaleString()}원<br/>
+                                                        (추가비용: +₩{diff5}원)
+                                                    </span>
+                                                </button>
+
+                                                {/* +10% 증액 버튼 */}
+                                                <button
+                                                    onClick={() => handleModifyKeywordBid(k.keywordId, k.keyword, k.bid, bidPlus10)}
+                                                    disabled={k.userLock}
+                                                    className="px-4 py-2 rounded-xl bg-orange-500/10 border border-orange-500/20 text-orange-400 hover:bg-orange-500/20 text-[10px] font-black uppercase transition-all disabled:opacity-30 disabled:cursor-not-allowed group/btn relative"
+                                                >
+                                                    +10%
+                                                    <span className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 hidden group-hover/btn:block w-48 p-3 bg-[#0f1315] border border-orange-500/30 text-white rounded-xl shadow-2xl text-[9px] font-bold text-center z-50 pointer-events-none">
+                                                        예상: ₩{bidPlus10.toLocaleString()}원<br/>
+                                                        (추가비용: +₩{diff10}원)
+                                                    </span>
+                                                </button>
+
+                                                {/* 1위 입찰 버튼 */}
+                                                <button
+                                                    onClick={() => handleKeyword1stBid(k.keywordId, k.keyword)}
+                                                    disabled={k.userLock}
+                                                    className="px-4 py-2 rounded-xl bg-blue-500/10 border border-blue-500/20 text-blue-400 hover:bg-blue-500/20 text-[10px] font-black uppercase transition-all disabled:opacity-30 disabled:cursor-not-allowed"
+                                                    title="1위 예상 입찰가 조회 후 즉시 변경"
+                                                >
+                                                    1위가
+                                                </button>
+                                            </div>
+                                        </td>
+                                    </motion.tr>
+                                );
+                            })}
+
+                            {keywordPerfList.length === 0 && !isFetchingKeywords && (
+                                <tr>
+                                    <td colSpan={6} className="px-10 py-20 text-center text-slate-500 font-bold uppercase tracking-widest text-xs">
+                                        스캔 완료된 키워드가 아직 없습니다. 실시간 전술 갱신 버튼을 눌러주십시오.
+                                    </td>
+                                </tr>
+                            )}
+                        </tbody>
+                    </table>
+                </div>
+            </motion.section>
+
             {/* 작전 지휘 모달 (Tactical Command Center) */}
             <AnimatePresence>
                 {selectedCamp && (
@@ -1158,22 +1577,148 @@ const Dashboard: React.FC<DashboardProps> = ({ userId }) => {
 
                                         <div className="relative group">
                                             <button
-                                                onClick={() => handleStrategyAction('auto_opt')}
-                                                disabled={actionStatus?.status === 'loading'}
-                                                className="w-full p-6 rounded-3xl bg-blue-500/10 border border-blue-500/20 hover:bg-blue-500/20 transition-all flex flex-col items-center gap-3 group disabled:opacity-50"
+                                                onClick={() => {
+                                                    setSelectedCamp(null);
+                                                    setShowAiSuggestions(true);
+                                                }}
+                                                className="w-full p-6 rounded-3xl bg-blue-500/10 border border-blue-500/20 hover:bg-blue-500/20 transition-all flex flex-col items-center gap-3 group"
                                             >
-                                                <span className={`material-symbols-outlined text-blue-400 text-3xl ${actionStatus?.status === 'loading' ? 'animate-spin' : 'group-hover:rotate-12'}`}>auto_fix_high</span>
-                                                <span className="text-[11px] font-black text-blue-400 uppercase">{actionStatus?.status === 'loading' ? '가동 중...' : '자동 최적화'}</span>
+                                                <span className="material-symbols-outlined text-blue-400 text-3xl group-hover:rotate-12">notifications_active</span>
+                                                <span className="text-[11px] font-black text-blue-400 uppercase">AI 전술 건의함 ({aiSuggestions.length})</span>
                                             </button>
                                             <div className="absolute bottom-full left-1/2 -translate-x-1/2 mb-4 w-64 p-4 bg-black/90 backdrop-blur-xl border border-white/10 rounded-2xl opacity-0 group-hover:opacity-100 transition-all pointer-events-none z-[110] shadow-2xl">
-                                                <p className="text-[10px] font-black text-blue-400 uppercase tracking-widest mb-1">Auto Optimization</p>
-                                                <p className="text-[11px] text-white font-bold leading-relaxed">AI가 저효율 키워드를 자동 선별하여 차단하고, 효율 중심의 리밸런싱을 수행합니다.</p>
+                                                <p className="text-[10px] font-black text-blue-400 uppercase tracking-widest mb-1">AI Suggestion Box</p>
+                                                <p className="text-[11px] text-white font-bold leading-relaxed">AI가 선별한 누수 및 에이스 키워드를 직접 확인하고 즉시 원클릭 차단/증액 조치를 수행합니다.</p>
                                                 <div className="absolute top-full left-1/2 -translate-x-1/2 border-8 border-transparent border-t-black/90"></div>
                                             </div>
                                         </div>
                                     </div>
                                     <button onClick={() => setSelectedCamp(null)} className="w-full py-5 rounded-3xl bg-white/5 border border-white/10 text-slate-400 text-xs font-black uppercase tracking-widest hover:bg-white/10 transition-all">전술 모달 닫기</button>
                                 </div>
+                            </div>
+                        </motion.div>
+                    </div>
+                )}
+            </AnimatePresence>
+
+            {/* [신규] AI 전술 건의함 모달 */}
+            <AnimatePresence>
+                {showAiSuggestions && (
+                    <div className="fixed inset-0 z-[100] flex items-center justify-center p-6 md:p-12 bg-black/95 backdrop-blur-2xl">
+                        <motion.div
+                            initial={{ scale: 0.9, opacity: 0, y: 50 }}
+                            animate={{ scale: 1, opacity: 1, y: 0 }}
+                            exit={{ scale: 0.9, opacity: 0, y: 50 }}
+                            className="w-full max-w-4xl bg-[#07090b] border border-white/10 rounded-[3rem] shadow-[0_50px_100px_rgba(0,0,0,0.8)] overflow-hidden flex flex-col max-h-[85vh] relative"
+                        >
+                            <div className="absolute top-0 left-0 w-full h-[1px] bg-gradient-to-r from-transparent via-amber-500/50 to-transparent" />
+
+                            <div className="p-12 border-b border-white/5 flex justify-between items-center bg-white/[0.02]">
+                                <div className="space-y-2">
+                                    <div className="flex items-center gap-4">
+                                        <div className="px-4 py-1.5 rounded-full bg-amber-500/10 border border-amber-500/20 text-[9px] font-black text-amber-500 uppercase tracking-[0.3em]">AI Tactical Suggestion Box</div>
+                                        <span className="text-[9px] font-black px-3 py-1.5 rounded-full bg-white/5 border border-white/5 text-slate-400">
+                                            건의 전술: {aiSuggestions.length}건
+                                        </span>
+                                    </div>
+                                    <h3 className="text-4xl font-black text-white italic tracking-tighter text-glow mt-4">AI 전술 건의함</h3>
+                                    <p className="text-xs font-bold text-slate-500 uppercase tracking-widest">누수 차단 및 에이스 키워드 화력 지원 대책</p>
+                                </div>
+                                <button onClick={() => setShowAiSuggestions(false)} className="w-16 h-16 rounded-[2rem] bg-white/5 flex items-center justify-center border border-white/10 hover:bg-rose-500/20 text-slate-400 hover:text-rose-500 transition-all group">
+                                    <span className="material-symbols-outlined text-3xl font-black group-hover:rotate-90 transition-transform">close</span>
+                                </button>
+                            </div>
+
+                            <div className="p-12 overflow-y-auto space-y-6 flex-1">
+                                {aiSuggestions.map((s, idx) => {
+                                    const isLeak = s.type === 'leak';
+                                    
+                                    // 예상 입찰가 연산
+                                    const bidPlus5 = Math.round(s.bid * 1.05);
+                                    const diff5 = bidPlus5 - s.bid;
+                                    const bidPlus10 = Math.round(s.bid * 1.10);
+                                    const diff10 = bidPlus10 - s.bid;
+
+                                    return (
+                                        <div 
+                                            key={idx} 
+                                            className={`p-8 rounded-[2.5rem] border flex flex-col md:flex-row justify-between items-start md:items-center gap-6 relative overflow-hidden transition-all ${
+                                                isLeak 
+                                                ? 'bg-rose-500/[0.02] border-rose-500/20' 
+                                                : 'bg-emerald-500/[0.02] border-emerald-500/20'
+                                            }`}
+                                        >
+                                            <div className="space-y-3 flex-1">
+                                                <div className="flex items-center gap-3">
+                                                    <span className={`px-3 py-1 rounded text-[9px] font-black uppercase tracking-widest ${
+                                                        isLeak ? 'bg-rose-500/20 text-rose-400' : 'bg-emerald-500/20 text-emerald-400'
+                                                    }`}>
+                                                        {isLeak ? '⚠️ 누수 감지' : '🚀 에이스 감지'}
+                                                    </span>
+                                                    <span className="text-lg font-black text-white italic">[{s.keyword}]</span>
+                                                </div>
+                                                <p className="text-xs font-bold text-slate-400">{s.reason}</p>
+                                                <p className="text-[11px] text-slate-500">추천조치: {s.recommendation}</p>
+                                            </div>
+
+                                            <div className="flex gap-3 shrink-0 items-center">
+                                                {isLeak ? (
+                                                    <button
+                                                        onClick={() => {
+                                                            handleToggleKeyword(s.keywordId, false);
+                                                        }}
+                                                        className="px-6 py-3 rounded-2xl bg-rose-500 text-black font-black text-xs hover:scale-105 transition-all shadow-[0_10px_20px_rgba(244,63,94,0.2)]"
+                                                    >
+                                                        즉시 OFF (차단)
+                                                    </button>
+                                                ) : (
+                                                    <>
+                                                        <button
+                                                            onClick={() => {
+                                                                handleModifyKeywordBid(s.keywordId, s.keyword, s.bid, bidPlus5);
+                                                            }}
+                                                            className="px-5 py-3 rounded-2xl bg-emerald-500 text-black font-black text-xs hover:scale-105 transition-all shadow-[0_10px_20px_rgba(16,185,129,0.2)] relative group/btn"
+                                                        >
+                                                            +5% 증액
+                                                            <span className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 hidden group-hover/btn:block w-40 p-3 bg-[#0f1315] border border-amber-500/30 text-white rounded-xl shadow-2xl text-[9px] font-bold text-center z-50 pointer-events-none">
+                                                                예상: ₩{bidPlus5.toLocaleString()}원<br/>
+                                                                (비용: +₩{diff5}원)
+                                                            </span>
+                                                        </button>
+                                                        <button
+                                                            onClick={() => {
+                                                                handleModifyKeywordBid(s.keywordId, s.keyword, s.bid, bidPlus10);
+                                                            }}
+                                                            className="px-5 py-3 rounded-2xl bg-amber-500 text-black font-black text-xs hover:scale-105 transition-all shadow-[0_10px_20px_rgba(245,158,11,0.2)] relative group/btn"
+                                                        >
+                                                            +10% 증액
+                                                            <span className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 hidden group-hover/btn:block w-40 p-3 bg-[#0f1315] border border-orange-500/30 text-white rounded-xl shadow-2xl text-[9px] font-bold text-center z-50 pointer-events-none">
+                                                                예상: ₩{bidPlus10.toLocaleString()}원<br/>
+                                                                (비용: +₩{diff10}원)
+                                                            </span>
+                                                        </button>
+                                                    </>
+                                                )}
+                                            </div>
+                                        </div>
+                                    );
+                                })}
+
+                                {aiSuggestions.length === 0 && (
+                                    <div className="py-20 text-center border border-dashed border-white/5 rounded-[2.5rem] flex flex-col items-center justify-center gap-4 bg-white/[0.01]">
+                                        <span className="material-symbols-outlined text-4xl text-slate-600">verified</span>
+                                        <p className="text-slate-500 font-bold uppercase tracking-widest text-xs">
+                                            현재 계정에 광고비 누수나 화력 지원이 급박한 에이스 키워드가 발견되지 않았습니다.<br/>
+                                            매우 건강하고 쾌적한 전술 상태입니다! 😎
+                                        </p>
+                                    </div>
+                                )}
+                            </div>
+                            
+                            <div className="p-10 border-t border-white/5 bg-white/[0.01] flex justify-end">
+                                <button onClick={() => setShowAiSuggestions(false)} className="px-8 py-4 rounded-2xl bg-white/5 border border-white/10 text-slate-400 text-xs font-black uppercase tracking-widest hover:bg-white/10 transition-all">
+                                    건의함 닫기
+                                </button>
                             </div>
                         </motion.div>
                     </div>

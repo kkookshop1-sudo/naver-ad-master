@@ -307,5 +307,47 @@ export const naverAdApi = {
             }
         });
         return Object.values(dailyMap).sort((a: any, b: any) => a.date.localeCompare(b.date));
+    },
+
+    // 키워드 상태 변경 (userLock: true -> OFF / false -> ON)
+    updateKeywordStatus: async (keywordId: string, userLock: boolean, userId?: string) => {
+        const keys = getApiKeys(userId);
+        if (!keys) throw new Error('API 키가 설정되지 않았습니다.');
+        const response = await fetch(`${PROXY_SERVER_URL}?v=${Date.now()}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                method: 'PUT',
+                path: `/ncc/keywords/${keywordId}?fields=userLock`,
+                apiKeyObj: keys,
+                body: { userLock: userLock }
+            })
+        });
+        if (!response.ok) {
+            const error = await response.json().catch(() => ({}));
+            throw new Error(error.detail || error.message || `키워드 상태 변경 실패 (${response.status})`);
+        }
+        return response.json();
+    },
+
+    // 키워드 입찰가 변경
+    updateKeywordBid: async (keywordId: string, bid: number, userId?: string) => {
+        const keys = getApiKeys(userId);
+        if (!keys) throw new Error('API 키가 설정되지 않았습니다.');
+        const response = await fetch(`${PROXY_SERVER_URL}?v=${Date.now()}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                method: 'PUT',
+                path: `/ncc/keywords/${keywordId}?fields=bid`,
+                apiKeyObj: keys,
+                body: { bid: bid }
+            })
+        });
+        if (!response.ok) {
+            const error = await response.json().catch(() => ({}));
+            throw new Error(error.detail || error.message || `키워드 입찰가 변경 실패 (${response.status})`);
+        }
+        return response.json();
     }
 };
